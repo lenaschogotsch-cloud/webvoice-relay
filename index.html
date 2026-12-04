@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WebVoice</title>
+<style>
+  :root{--bg:#12141a;--card:#1c1f29;--fg:#e8eaf0;--mut:#8a90a2;--ok:#3ddc84;--bad:#ff5c5c;--acc:#5b8cff}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--fg);font-family:system-ui,sans-serif;display:flex;justify-content:center;padding:24px}
+  main{width:100%;max-width:480px}
+  h1{font-size:20px;margin:0 0 4px}
+  .card{background:var(--card);border-radius:14px;padding:16px;margin-top:14px}
+  #status{color:var(--mut);font-size:14px}
+  button{background:var(--acc);color:#fff;border:0;border-radius:10px;padding:12px 16px;font-size:15px;cursor:pointer;width:100%}
+  button.off{background:#3a3f50}
+  button.red{background:var(--bad)}
+  .row{display:flex;gap:10px;margin-top:10px}
+  ul{list-style:none;margin:0;padding:0}
+  li{display:flex;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid #2a2e3b}
+  li:last-child{border:0}
+  .dot{width:12px;height:12px;border-radius:50%;background:#3a3f50;transition:background .1s}
+  .dot.talk{background:var(--ok);box-shadow:0 0 8px var(--ok)}
+  .meter{height:8px;background:#2a2e3b;border-radius:4px;overflow:hidden;margin-top:10px}
+  #lvl{height:100%;width:0;background:var(--ok);transition:width .05s}
+  label{font-size:14px;color:var(--mut);display:block;margin-top:12px}
+  input[type=range]{width:100%}
+</style>
+</head>
+<body>
+<main>
+  <h1>🎙️ WebVoice</h1>
+  <div id="status">Bereit.</div>
+  <div class="card">
+    <button id="connect">Verbinden &amp; Mikrofon aktivieren</button>
+    <div class="row">
+      <button id="mute" class="off" disabled>Mikro: an</button>
+      <button id="deaf" class="off" disabled>Ton: an</button>
+    </div>
+    <div class="meter"><div id="lvl"></div></div>
+    <label>Mikrofon-Schwelle <input id="gate" type="range" min="50" max="3000" value="250"></label>
+    <label>Gesamtlautstärke <input id="master" type="range" min="0" max="200" value="100"></label>
+  </div>
+  <div class="card"><b>Spieler verbunden</b><ul id="list"></ul></div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const params = new URLSearchParams(location.search);
+const token = params.get('t');
+let ctx, ws, stream, master, muted = false, deaf = false, myId = null;
+const names = {}, speakers = {}, roster = new Set();
+
+function status(t){ $('status').textContent = t; }
+if(!token) status('Kein Token. Gib im Spiel /voice web ein und benutze den Link.');
+
+function uuidFromBytes(b){
+  const h = [...b].map(x => x.toString(16).padStart(2,'0')).join('');
+  return `${h.slice(0,8)}-${h.slice(8,12)}-${h.slice(12,16)}-${h.slice(16,20)}-${h.slice(20)}`;
+}
+
+function renderList(){
+  const ul = $('list'); ul.innerHTML = '';
+  for(const id of roster){
+    const li = document.createElement('li');
+    const d = document.createElement('span'); d.className = 'dot'; d.id = 'dot-' + id;
+    li.append(d, document.createTextNode((names[id] || id) + (id === myId ? ' (du)' : '')));
+    ul.append(li);
+  }
+}
+
+const workletSrc = `
+class Cap extends AudioWorkletProcessor{
+  constructor(){super();this.ratio=sampleRate/16000;this.t=0;this.sum=0;this.cnt=0;this.out=new Int16Array(320);this.n=0;}
+  process(inputs){
+    const ch=inputs[0][0]; if(!ch) return true;
+    for(let i=0;i<ch.length;i++){
+      this.sum+=ch[i];this.cnt++;this.t+=1;
+      if(this.t>=this.ratio){
+        this.t-=this.ratio;
+        let v=this.sum/this.cnt;this.sum=0;this.cnt=0;
+        v=Math.max(-1,Math.min(1,v));
+        this.out[this.n++]=v<0?v*32768:v*32767;
+        if(this.n===320){this.port.postMessage(this.out.buffer,[this.out.buffer]);this.out=new Int16Array(320);this.n=0;}
+      }
+    }
+    return true;
+  }
+}
+registerProcessor('cap',Cap);`;
+
+let hold = 0;
+async function startMic(){
+  stream = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
+  const url = URL.createObjectURL(new Blob([workletSrc],{type:'application/javascript'}));
+  await ctx.audioWorklet.addModule(url);
+  const src = ctx.createMediaStreamSource(stream);
+  const node = new AudioWorkletNode(ctx,'cap');
+  node.port.onmessage = e => {
+    const pcm = new Int16Array(e.data);
+    let s = 0; for(let i=0;i<pcm.length;i++) s += pcm[i]*pcm[i];
+    const rms = Math.sqrt(s/pcm.length);
+    $('lvl').style.width = Math.min(100, rms/60) + '%';
+    if(rms > +$('gate').value) hold = 12;
+    if(muted || hold <= 0){ hold = Math.max(0, hold-1); return; }
+    hold--;
+    if(ws && ws.readyState === 1) ws.send(e.data);
+    mark(myId);
+  };
+  src.connect(node);
+}
+
+function mark(id, dur = 250){
+  if(!id) return;
+  const el = $('dot-' + id); if(el) el.classList.add('talk');
+  clearTimeout(speakers[id]);
+  speakers[id] = setTimeout(() => { const e = $('dot-' + id); if(e) e.classList.remove('talk'); }, dur);
+}
+
+const next = {};
+function play(buf){
+  if(deaf) return;
+  const dv = new DataView(buf);
+  if(dv.getUint8(0) !== 1) return;
+  const id = uuidFromBytes(new Uint8Array(buf, 1, 16));
+  const vol = dv.getUint8(17) / 255;
+  const samples = (buf.byteLength - 18) >> 1;
+  if(samples <= 0) return;
+  const pcm = new Int16Array(buf, 18, samples);
+  const f = new Float32Array(samples);
+  for(let i=0;i<samples;i++) f[i] = pcm[i] / 32768;
+  const ab = ctx.createBuffer(1, samples, 16000);
+  ab.copyToChannel(f, 0);
+  const g = ctx.createGain(); g.gain.value = vol * vol * (+$('master').value / 100);
+  const s = ctx.createBufferSource(); s.buffer = ab; s.connect(g); g.connect(ctx.destination);
+  const now = ctx.currentTime;
+  let t = next[id] || 0;
+  if(t < now + 0.04 || t > now + 0.6) t = now + 0.08;   // Jitter-Puffer
+  s.start(t); next[id] = t + ab.duration;
+  mark(id, 300);
+}
+
+$('connect').onclick = async () => {
+  if(!token) return;
+  try{
+    status('Verbinde ...');
+    ctx = new (window.AudioContext || window.webkitAudioContext)();
+    await ctx.resume();
+    await startMic();
+    const wsUrl = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/voice?t=' + encodeURIComponent(token);
+    ws = new WebSocket(wsUrl); ws.binaryType = 'arraybuffer';
+    ws.onmessage = e => {
+      if(typeof e.data === 'string'){
+        const m = JSON.parse(e.data);
+        if(m.t === 'ready'){ myId = m.id; names[m.id] = m.name; status('Verbunden als ' + m.name); }
+        if(m.t === 'roster'){ roster.clear(); m.players.forEach(p => { roster.add(p.id); names[p.id] = p.name; }); renderList(); }
+      } else play(e.data);
+    };
+    ws.onclose = ev => {
+      status(ev.code === 4001 ? 'Token ungültig – gib /voice web im Spiel neu ein.' :
+             ev.code === 4002 ? 'Du hast dich an anderer Stelle verbunden.' : 'Verbindung getrennt.');
+      $('connect').disabled = false; $('mute').disabled = $('deaf').disabled = true;
+    };
+    $('connect').disabled = false; $('connect').textContent = 'Neu verbinden';
+    $('mute').disabled = $('deaf').disabled = false;
+  }catch(err){
+    status('Fehler: ' + err.message + (location.protocol !== 'https:' && location.hostname !== 'localhost' ? ' (Mikrofon braucht HTTPS!)' : ''));
+  }
+};
+$('mute').onclick = () => { muted = !muted; $('mute').textContent = 'Mikro: ' + (muted ? 'aus' : 'an'); $('mute').className = muted ? 'red' : 'off'; };
+$('deaf').onclick = () => { deaf = !deaf; $('deaf').textContent = 'Ton: ' + (deaf ? 'aus' : 'an'); $('deaf').className = deaf ? 'red' : 'off'; };
+</script>
+</body>
+</html>
